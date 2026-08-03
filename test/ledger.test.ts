@@ -190,6 +190,39 @@ describe('fit', () => {
     expect(() => l.fit()).toThrow(/Cannot fit the context/);
   });
 
+  it('takes a removal that frees nothing when a later one pays off', () => {
+    // A non-additive counter can price two blocks at ten together and ten
+    // apart: each alone frees nothing and both have to go. A rule
+    // demanding per-step savings gives up while a fit is available.
+    const paired = (text: string): number => (text.includes('x') || text.includes('y') ? 10 : 0);
+    const l = new Ledger({ limit: 5, maxOutput: 1, count: paired, render: (b) => b.map((e) => e.text).join('') });
+    l.add(block('a', 'x'));
+    l.add(block('b', 'y'));
+    const result = l.fit();
+    expect(result.evicted.map((each) => each.id)).toEqual(['a', 'b']);
+    expect(result.evicted[0]!.freed).toBe(0);
+    expect(l.total()).toBe(0);
+  });
+
+  it('evicts every removable block when it has to', () => {
+    const empty = ledger();
+    const l = ledger({ limit: empty.total() + 2, maxOutput: 1 });
+    for (let i = 0; i < 4; i++) l.add(block(`b${i}`, `content ${i}`, { priority: i }));
+    const result = l.fit();
+    expect(result.evicted).toHaveLength(4);
+    expect(l.blocks).toHaveLength(0);
+  });
+
+  it('commits nothing when it cannot fit', () => {
+    // A fit that throws after deleting half the context has destroyed the
+    // thing it was asked to preserve.
+    const empty = ledger();
+    const l = ledger({ limit: empty.total(), maxOutput: 1 });
+    for (let i = 0; i < 3; i++) l.add(block(`b${i}`, `content ${i}`));
+    expect(() => l.fit()).toThrow(/Cannot fit/);
+    expect(l.blocks).toHaveLength(3);
+  });
+
   it('does not spin when a removal frees nothing', () => {
     // A ledger that counts a zero-saving removal as progress evicts the
     // whole context one useless block at a time.
@@ -198,7 +231,9 @@ describe('fit', () => {
     l.add(block('a', 'x'));
     l.add(block('b', 'y'));
     expect(() => l.fit()).toThrow(/Cannot fit/);
+    // And nothing was thrown away chasing a fit that was never available.
     expect(l.has('a')).toBe(true);
+    expect(l.has('b')).toBe(true);
   });
 
   it('reports what is left under the budget', () => {
@@ -299,13 +334,19 @@ describe('blocks', () => {
     expect(() => ledger().remove('ghost')).toThrow(/No block with id/);
   });
 
-  it('hands back copies, so the ledger cannot be edited behind its own back', () => {
+  it('cannot be edited behind its own back through the getter', () => {
+    // Copying the array is not enough: the objects inside are shared, so
+    // a field assignment reaches into the ledger and skips the cache
+    // invalidation, leaving the total describing a context that is gone.
     const l = ledger();
     l.add(block('a', 'alpha'));
     const before = l.total();
-    const copy = l.blocks;
-    (copy as Block[]).push(block('b', 'lots of extra words here'));
+    expect(() => (l.blocks as Block[]).push(block('b', 'extra words'))).toThrow(TypeError);
+    expect(() => {
+      (l.blocks[0] as { text: string }).text = 'a much longer replacement text here';
+    }).toThrow(TypeError);
     expect(l.total()).toBe(before);
+    expect(l.total()).toBe(wordishCounter(l.render()));
   });
 
   it('keeps insertion order in the render', () => {

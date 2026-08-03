@@ -102,8 +102,16 @@ export class Ledger {
     return this.#limit - this.#maxOutput;
   }
 
-  get blocks(): readonly Block[] {
-    return [...this.#blocks];
+  /**
+   * The blocks, frozen.
+   *
+   * Copying the array is not enough: the objects inside it are shared, so
+   * `ledger.blocks[0].text = …` reaches straight into the ledger's state
+   * and skips the cache invalidation. The total then keeps reporting a
+   * number for a context that no longer exists.
+   */
+  get blocks(): readonly Readonly<Block>[] {
+    return Object.freeze([...this.#blocks]);
   }
 
   add(block: Block): void {
@@ -119,7 +127,7 @@ export class Ledger {
         'duplicateBlock',
       );
     }
-    this.#blocks.push({ ...block });
+    this.#blocks.push(Object.freeze({ ...block }));
     this.#invalidate();
   }
 
@@ -194,48 +202,52 @@ export class Ledger {
    * stops when the arithmetic says it fits rather than when it does.
    */
   fit(): FitResult {
-    const evicted: Eviction[] = [];
     if (this.fits()) {
-      return { fits: true, evicted, total: this.total(), remaining: this.remaining };
+      return { fits: true, evicted: [], total: this.total(), remaining: this.remaining };
     }
 
-    for (let step = 0; step < this.#blocks.length + 1 && !this.fits(); step++) {
-      const candidates = this.#blocks
-        .map((block, index) => ({ block, index }))
-        .filter(({ block }) => block.pinned !== true)
-        .sort(
-          (a, b) =>
-            (a.block.priority ?? 0) - (b.block.priority ?? 0) || a.index - b.index,
-        );
-      if (candidates.length === 0) break;
+    // Lowest priority first, then insertion order. Every candidate is
+    // considered: a bound that shrinks as blocks leave stops partway
+    // through and reports impossible while removable blocks remain.
+    const order = this.#blocks
+      .map((block, index) => ({ block, index }))
+      .filter(({ block }) => block.pinned !== true)
+      .sort((a, b) => (a.block.priority ?? 0) - (b.block.priority ?? 0) || a.index - b.index)
+      .map(({ block }) => block);
 
-      // A removal that frees nothing is not progress, and a ledger that
-      // counts it as progress evicts the whole context one useless block
-      // at a time. Take the first candidate that actually helps.
-      let chosen: { id: string; freed: number } | undefined;
-      for (const { block } of candidates) {
-        const freed = this.marginalCost(block.id);
-        if (freed > 0) {
-          chosen = { id: block.id, freed };
-          break;
-        }
-      }
-      if (!chosen) break;
+    let plan = [...this.#blocks];
+    let total = this.total();
+    const evicted: Eviction[] = [];
 
-      this.remove(chosen.id);
-      evicted.push(chosen);
+    for (const candidate of order) {
+      const next = plan.filter((each) => each.id !== candidate.id);
+      const after = this.#count(this.#render(next));
+      // A removal that frees nothing is still taken. With a non-additive
+      // counter two blocks can cost ten together and ten apart, so each
+      // one alone frees nothing and BOTH have to go — a rule demanding
+      // per-step savings gives up while a fit is still available.
+      evicted.push({ id: candidate.id, freed: total - after });
+      plan = next;
+      total = after;
+      if (total <= this.budget) break;
     }
 
-    if (!this.fits()) {
+    if (total > this.budget) {
+      // Nothing is committed. A fit that throws after deleting half the
+      // context has destroyed the thing it was asked to preserve.
       const pinned = this.#blocks.filter((block) => block.pinned === true).map((block) => block.id);
       throw new LedgerError(
         `Cannot fit the context in ${this.budget} tokens (limit ${this.#limit} less ${this.#maxOutput} ` +
-          `reserved for output); ${this.total()} remain` +
+          `reserved for output); ${total} remain with everything removable gone` +
           (pinned.length > 0 ? `, held by pinned blocks: ${pinned.join(', ')}` : '') +
           '. Raise the limit, lower the reservation, or unpin something.',
         'impossible',
       );
     }
+
+    this.#blocks.length = 0;
+    this.#blocks.push(...plan);
+    this.#invalidate();
     return { fits: true, evicted, total: this.total(), remaining: this.remaining };
   }
 
