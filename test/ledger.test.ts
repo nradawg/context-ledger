@@ -145,6 +145,24 @@ describe('marginal cost', () => {
     void l;
   });
 
+  it('does not let a nested callback unlock the outer one', () => {
+    // A renderer that calls a read nests a counter callback inside
+    // itself; a wrapper that clears the flag hands the lock back.
+    const reentrant: Ledger = new Ledger({
+      limit: 1000,
+      maxOutput: 10,
+      count: wordishCounter,
+      render: (blocks) => {
+        if (reentrant.has('a')) reentrant.nominalCost('a');
+        reentrant.add(block('sneaky', 'added mid-render'));
+        return blocks.map((each) => each.text).join(' ');
+      },
+    });
+    reentrant.add(block('a', 'alpha'));
+    expect(() => reentrant.render()).toThrow(/while a renderer or counter is running/);
+    expect(reentrant.has('sneaky')).toBe(false);
+  });
+
   it('refuses a counter that mutates the ledger while it runs', () => {
     const reentrant: Ledger = new Ledger({
       limit: 1000,
@@ -276,7 +294,7 @@ describe('fit', () => {
     if (text === 'pa') return 1;
     return text.length;
   };
-  const seamed = (policy?: 'priority' | 'fewest') => {
+  const seamed = (policy?: 'priority' | 'leastLoss') => {
     const l = new Ledger({
       limit: 2,
       maxOutput: 1,
@@ -297,10 +315,27 @@ describe('fit', () => {
     expect(l.fit().evicted.map((each) => each.id)).toEqual(['a', 'b']);
   });
 
+  it('prefers a single removal that fits over two that also would', () => {
+    // Costs 1, 4, 5 against a budget of 6: taking the first candidate
+    // that merely helps evicts two blocks where one would have done.
+    const sizes: Record<string, number> = { a: 1, b: 4, c: 5 };
+    const l = new Ledger({
+      limit: 7,
+      maxOutput: 1,
+      count: (text) => [...text].reduce((sum, ch) => sum + (sizes[ch] ?? 0), 0),
+      render: (blocks) => blocks.map((each) => each.text).join(''),
+      policy: 'leastLoss',
+    });
+    l.add(block('a', 'a', { priority: 0 }));
+    l.add(block('b', 'b', { priority: 1 }));
+    l.add(block('c', 'c', { priority: 2 }));
+    expect(l.fit().evicted.map((each) => each.id)).toEqual(['b']);
+  });
+
   it('can be asked to discard as little as possible instead', () => {
     // Dropping `b` alone fits; dropping `a` first saves nothing. This
     // policy takes the removal that helps, and can outrank priority.
-    const l = seamed('fewest');
+    const l = seamed('leastLoss');
     expect(l.fit().evicted.map((each) => each.id)).toEqual(['b']);
     expect(l.has('a')).toBe(true);
   });

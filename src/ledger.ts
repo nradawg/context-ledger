@@ -49,12 +49,16 @@ export const jsonEnvelope: Renderer = (blocks) =>
  * Which block leaves first when something has to.
  *
  * `priority` is the contract the Block field describes: lowest priority
- * goes, in order, whatever the seams do. `fewest` instead takes the
- * highest-priority-first candidate whose removal actually reduces the
- * count — it discards less context and it CAN evict a higher-priority
- * block ahead of a lower-priority one, which is why it is not the default.
+ * goes, in order, whatever the seams do.
+ *
+ * `leastLoss` tries to keep more context: it prefers a candidate whose
+ * removal fits the budget on its own, then any candidate that reduces the
+ * count at all. It is GREEDY, not minimal — a guaranteed-smallest set
+ * would mean searching subsets, which is exponential in the block count —
+ * and it can evict a higher-priority block ahead of a lower-priority one,
+ * which is why it is not the default.
  */
-export type EvictionPolicy = 'priority' | 'fewest';
+export type EvictionPolicy = 'priority' | 'leastLoss';
 
 export interface LedgerOptions {
   /** Total tokens the model will accept, prompt and completion together. */
@@ -124,11 +128,17 @@ export class Ledger {
    * reentrant call is the only version of this that stays true.
    */
   #callback<T>(run: () => T): T {
+    // The PREVIOUS value is restored, not `false`. A renderer that calls
+    // a read like `nominalCost` nests a counter callback inside itself,
+    // and a wrapper that unconditionally clears the flag hands the lock
+    // back to the renderer — which can then mutate the ledger while its
+    // own result is still being cached.
+    const outer = this.#busy;
     this.#busy = true;
     try {
       return run();
     } finally {
-      this.#busy = false;
+      this.#busy = outer;
     }
   }
 
@@ -306,13 +316,14 @@ export class Ledger {
       // zero-saving removals altogether gives up when two blocks cost ten
       // together and ten apart, where both have to go.
       // Strict priority by default, because that is what the Block field
-      // promises. `fewest` looks for the first candidate that actually
-      // reduces the count — it discards less and it can take a
-      // higher-priority block ahead of a lower-priority one, which is a
-      // trade the caller has to choose rather than inherit.
+      // promises. `leastLoss` looks first for a candidate that fits the
+      // budget ON ITS OWN — taking the first one that merely helps evicts
+      // two blocks where one would have done.
       const chosen =
-        this.#policy === 'fewest'
-          ? (measured.find((each) => each.after < total) ?? measured[0]!)
+        this.#policy === 'leastLoss'
+          ? (measured.find((each) => each.after <= this.budget) ??
+             measured.find((each) => each.after < total) ??
+             measured[0]!)
           : measured[0]!;
       evicted.push({ id: chosen.candidate.id, freed: total - chosen.after });
       plan = plan.filter((each) => each.id !== chosen.candidate.id);
