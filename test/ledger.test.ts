@@ -127,6 +127,51 @@ describe('marginal cost', () => {
     expect(l.blocks.map((each) => each.id)).toEqual(['a', 'b']);
   });
 
+  it('refuses a renderer that mutates the ledger while it runs', () => {
+    // The outer call would cache text and a count from the OLD snapshot,
+    // leaving `blocks` and `total()` describing different contexts.
+    const l = ledger();
+    const reentrant = new Ledger({
+      limit: 1000,
+      maxOutput: 10,
+      count: wordishCounter,
+      render: (blocks) => {
+        reentrant.add(block('sneaky', 'added mid-render'));
+        return blocks.map((each) => each.text).join(' ');
+      },
+    });
+    reentrant.add(block('a', 'alpha'));
+    expect(() => reentrant.render()).toThrow(/while a renderer or counter is running/);
+    void l;
+  });
+
+  it('refuses a counter that mutates the ledger while it runs', () => {
+    const reentrant: Ledger = new Ledger({
+      limit: 1000,
+      maxOutput: 10,
+      count: (text) => {
+        reentrant.remove('a');
+        return wordishCounter(text);
+      },
+    });
+    reentrant.add(block('a', 'alpha'));
+    expect(() => reentrant.total()).toThrow(/while a renderer or counter is running/);
+  });
+
+  it('does not let verify() be the thing that deletes a block', () => {
+    // The production invariant check was calling the renderer with the
+    // real array.
+    const destructive: Renderer = (blocks) => {
+      (blocks as Block[]).pop?.();
+      return blocks.map((each) => each.text).join(' ');
+    };
+    const l = ledger({ render: destructive });
+    l.add(block('a', 'alpha'));
+    l.add(block('b', 'beta'));
+    expect(() => l.verify()).toThrow(TypeError);
+    expect(l.blocks).toHaveLength(2);
+  });
+
   it('refuses a renderer that does not return a string', () => {
     const l = ledger({ render: (() => 42) as never });
     l.add(block('a', 'alpha'));
@@ -225,26 +270,38 @@ describe('fit', () => {
     expect(l.total()).toBe(0);
   });
 
-  it('does not discard a block that costs nothing when another one fits', () => {
-    // Dropping `b` alone fits; dropping `a` first saves zero. A loop that
-    // goes strictly in priority order throws both away for nothing.
-    const seams = (text: string): number => {
-      if (text === 'pab') return 2;
-      if (text === 'pb') return 2;
-      if (text === 'pa') return 1;
-      return text.length;
-    };
+  const seams = (text: string): number => {
+    if (text === 'pab') return 2;
+    if (text === 'pb') return 2;
+    if (text === 'pa') return 1;
+    return text.length;
+  };
+  const seamed = (policy?: 'priority' | 'fewest') => {
     const l = new Ledger({
       limit: 2,
       maxOutput: 1,
       count: seams,
       render: (blocks) => blocks.map((each) => each.text).join(''),
+      policy,
     });
     l.add(block('p', 'p', { pinned: true }));
     l.add(block('a', 'a', { priority: 0 }));
     l.add(block('b', 'b', { priority: 1 }));
-    const result = l.fit();
-    expect(result.evicted.map((each) => each.id)).toEqual(['b']);
+    return l;
+  };
+
+  it('honours priority order by default, even when it costs more removals', () => {
+    // `a` is lowest priority, so `a` goes first — whatever the seams do.
+    // That is what the Block field promises.
+    const l = seamed();
+    expect(l.fit().evicted.map((each) => each.id)).toEqual(['a', 'b']);
+  });
+
+  it('can be asked to discard as little as possible instead', () => {
+    // Dropping `b` alone fits; dropping `a` first saves nothing. This
+    // policy takes the removal that helps, and can outrank priority.
+    const l = seamed('fewest');
+    expect(l.fit().evicted.map((each) => each.id)).toEqual(['b']);
     expect(l.has('a')).toBe(true);
   });
 

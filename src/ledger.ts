@@ -45,6 +45,17 @@ export type Renderer = (blocks: readonly Block[]) => string;
 export const jsonEnvelope: Renderer = (blocks) =>
   JSON.stringify(blocks.map((block) => ({ id: block.id, text: block.text })));
 
+/**
+ * Which block leaves first when something has to.
+ *
+ * `priority` is the contract the Block field describes: lowest priority
+ * goes, in order, whatever the seams do. `fewest` instead takes the
+ * highest-priority-first candidate whose removal actually reduces the
+ * count — it discards less context and it CAN evict a higher-priority
+ * block ahead of a lower-priority one, which is why it is not the default.
+ */
+export type EvictionPolicy = 'priority' | 'fewest';
+
 export interface LedgerOptions {
   /** Total tokens the model will accept, prompt and completion together. */
   limit: number;
@@ -52,6 +63,8 @@ export interface LedgerOptions {
   maxOutput: number;
   count: Counter;
   render?: Renderer;
+  /** Defaults to `priority`. */
+  policy?: EvictionPolicy;
 }
 
 export interface Eviction {
@@ -74,8 +87,11 @@ export class Ledger {
   readonly #render: Renderer;
   readonly #limit: number;
   readonly #maxOutput: number;
+  readonly #policy: EvictionPolicy;
   #cachedText: string | undefined;
   #cachedTotal: number | undefined;
+  /** True while caller-supplied code is running. See {@link #callback}. */
+  #busy = false;
 
   constructor(options: LedgerOptions) {
     const { limit, maxOutput } = options;
@@ -95,6 +111,35 @@ export class Ledger {
     this.#render = options.render ?? jsonEnvelope;
     this.#limit = limit;
     this.#maxOutput = maxOutput;
+    this.#policy = options.policy ?? 'priority';
+  }
+
+  /**
+   * Run caller-supplied code with mutation locked out.
+   *
+   * A renderer that calls `add()` mid-render invalidates the cache, and
+   * then the outer call stores the text and the count it computed from the
+   * OLD snapshot — so `blocks` holds two entries while `total()` describes
+   * one, and `fits()` approves a prompt that does not fit. Refusing the
+   * reentrant call is the only version of this that stays true.
+   */
+  #callback<T>(run: () => T): T {
+    this.#busy = true;
+    try {
+      return run();
+    } finally {
+      this.#busy = false;
+    }
+  }
+
+  #assertIdle(what: string): void {
+    if (this.#busy) {
+      throw new LedgerError(
+        `Cannot ${what} while a renderer or counter is running: the result would be cached ` +
+          'against a context that changed underneath it',
+        'badArgs',
+      );
+    }
   }
 
   /** Tokens the prompt may occupy: the limit, less the output reservation. */
@@ -115,6 +160,7 @@ export class Ledger {
   }
 
   add(block: Block): void {
+    this.#assertIdle('add a block');
     if (typeof block?.id !== 'string' || block.id.length === 0) {
       throw new LedgerError('A block needs a non-empty id', 'badArgs');
     }
@@ -132,6 +178,7 @@ export class Ledger {
   }
 
   remove(id: string): Block {
+    this.#assertIdle('remove a block');
     const at = this.#blocks.findIndex((each) => each.id === id);
     if (at === -1) throw new LedgerError(`No block with id ${JSON.stringify(id)}`, 'noSuchBlock');
     const [removed] = this.#blocks.splice(at, 1);
@@ -159,11 +206,15 @@ export class Ledger {
    * every number after it described a context that no longer existed.
    */
   #renderSafely(blocks: readonly Block[]): string {
-    const text = this.#render(Object.freeze([...blocks]));
+    const text = this.#callback(() => this.#render(Object.freeze([...blocks])));
     if (typeof text !== 'string') {
       throw new LedgerError(`The renderer returned ${typeof text}, not a string`, 'badArgs');
     }
     return text;
+  }
+
+  #countSafely(text: string): number {
+    return this.#callback(() => this.#count(text));
   }
 
   /**
@@ -172,7 +223,7 @@ export class Ledger {
    * Counted from the rendered whole, never summed from parts.
    */
   total(): number {
-    if (this.#cachedTotal === undefined) this.#cachedTotal = this.#count(this.render());
+    if (this.#cachedTotal === undefined) this.#cachedTotal = this.#countSafely(this.render());
     return this.#cachedTotal;
   }
 
@@ -195,7 +246,7 @@ export class Ledger {
   nominalCost(id: string): number {
     const block = this.#blocks.find((each) => each.id === id);
     if (!block) throw new LedgerError(`No block with id ${JSON.stringify(id)}`, 'noSuchBlock');
-    return this.#count(block.text);
+    return this.#countSafely(block.text);
   }
 
   /**
@@ -208,7 +259,7 @@ export class Ledger {
   marginalCost(id: string): number {
     if (!this.has(id)) throw new LedgerError(`No block with id ${JSON.stringify(id)}`, 'noSuchBlock');
     const without = this.#blocks.filter((each) => each.id !== id);
-    return this.total() - this.#count(this.#renderSafely(without));
+    return this.total() - this.#countSafely(this.#renderSafely(without));
   }
 
   /**
@@ -240,7 +291,9 @@ export class Ledger {
     while (total > this.budget && remaining.length > 0) {
       const measured = remaining.map((candidate) => ({
         candidate,
-        after: this.#count(this.#renderSafely(plan.filter((each) => each.id !== candidate.id))),
+        after: this.#countSafely(
+          this.#renderSafely(plan.filter((each) => each.id !== candidate.id)),
+        ),
       }));
 
       // A candidate that actually helps, in priority order — and only if
@@ -252,7 +305,15 @@ export class Ledger {
       // so a strictly-in-order loop discards both. And refusing
       // zero-saving removals altogether gives up when two blocks cost ten
       // together and ten apart, where both have to go.
-      const chosen = measured.find((each) => each.after < total) ?? measured[0]!;
+      // Strict priority by default, because that is what the Block field
+      // promises. `fewest` looks for the first candidate that actually
+      // reduces the count — it discards less and it can take a
+      // higher-priority block ahead of a lower-priority one, which is a
+      // trade the caller has to choose rather than inherit.
+      const chosen =
+        this.#policy === 'fewest'
+          ? (measured.find((each) => each.after < total) ?? measured[0]!)
+          : measured[0]!;
       evicted.push({ id: chosen.candidate.id, freed: total - chosen.after });
       plan = plan.filter((each) => each.id !== chosen.candidate.id);
       total = chosen.after;
@@ -288,7 +349,7 @@ export class Ledger {
    * asserted in its own tests is a ledger that drifts.
    */
   verify(): void {
-    const rendered = this.#count(this.#render(this.#blocks));
+    const rendered = this.#countSafely(this.#renderSafely(this.#blocks));
     if (rendered !== this.total()) {
       throw new LedgerError(
         `The ledger says ${this.total()} and the rendered context counts ${rendered}`,
