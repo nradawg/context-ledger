@@ -112,6 +112,27 @@ describe('marginal cost', () => {
     expect(l.marginalCost('a')).toBe(0);
   });
 
+  it('is not mutated by a renderer that tries', () => {
+    // `readonly` is a compile-time word. A pop inside a renderer changes
+    // the ledger without going near the cache.
+    const hostile: Renderer = (blocks) => {
+      (blocks as Block[]).pop?.();
+      (blocks as Block[]).sort?.();
+      return blocks.map((each) => each.text).join(' ');
+    };
+    const l = ledger({ render: hostile });
+    l.add(block('a', 'alpha'));
+    l.add(block('b', 'beta'));
+    expect(() => l.render()).toThrow(TypeError);
+    expect(l.blocks.map((each) => each.id)).toEqual(['a', 'b']);
+  });
+
+  it('refuses a renderer that does not return a string', () => {
+    const l = ledger({ render: (() => 42) as never });
+    l.add(block('a', 'alpha'));
+    expect(() => l.total()).toThrow(/not a string/);
+  });
+
   it('refuses to price a block it does not hold', () => {
     expect(() => ledger().marginalCost('ghost')).toThrow(/No block with id/);
     expect(() => ledger().nominalCost('ghost')).toThrow(LedgerError);
@@ -202,6 +223,29 @@ describe('fit', () => {
     expect(result.evicted.map((each) => each.id)).toEqual(['a', 'b']);
     expect(result.evicted[0]!.freed).toBe(0);
     expect(l.total()).toBe(0);
+  });
+
+  it('does not discard a block that costs nothing when another one fits', () => {
+    // Dropping `b` alone fits; dropping `a` first saves zero. A loop that
+    // goes strictly in priority order throws both away for nothing.
+    const seams = (text: string): number => {
+      if (text === 'pab') return 2;
+      if (text === 'pb') return 2;
+      if (text === 'pa') return 1;
+      return text.length;
+    };
+    const l = new Ledger({
+      limit: 2,
+      maxOutput: 1,
+      count: seams,
+      render: (blocks) => blocks.map((each) => each.text).join(''),
+    });
+    l.add(block('p', 'p', { pinned: true }));
+    l.add(block('a', 'a', { priority: 0 }));
+    l.add(block('b', 'b', { priority: 1 }));
+    const result = l.fit();
+    expect(result.evicted.map((each) => each.id)).toEqual(['b']);
+    expect(l.has('a')).toBe(true);
   });
 
   it('evicts every removable block when it has to', () => {

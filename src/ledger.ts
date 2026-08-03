@@ -145,8 +145,25 @@ export class Ledger {
 
   /** The exact text that would be sent. */
   render(): string {
-    if (this.#cachedText === undefined) this.#cachedText = this.#render(this.#blocks);
+    if (this.#cachedText === undefined) this.#cachedText = this.#renderSafely(this.#blocks);
     return this.#cachedText;
+  }
+
+  /**
+   * Every renderer call, through a frozen snapshot.
+   *
+   * `readonly` is a compile-time word. Handing the real array to a
+   * caller-supplied function means a `pop()` or a `sort()` inside it
+   * changes the ledger without going near the cache — the reproduction
+   * turned a two-block ledger into a one-block one during a render, and
+   * every number after it described a context that no longer existed.
+   */
+  #renderSafely(blocks: readonly Block[]): string {
+    const text = this.#render(Object.freeze([...blocks]));
+    if (typeof text !== 'string') {
+      throw new LedgerError(`The renderer returned ${typeof text}, not a string`, 'badArgs');
+    }
+    return text;
   }
 
   /**
@@ -191,7 +208,7 @@ export class Ledger {
   marginalCost(id: string): number {
     if (!this.has(id)) throw new LedgerError(`No block with id ${JSON.stringify(id)}`, 'noSuchBlock');
     const without = this.#blocks.filter((each) => each.id !== id);
-    return this.total() - this.#count(this.#render(without));
+    return this.total() - this.#count(this.#renderSafely(without));
   }
 
   /**
@@ -218,18 +235,31 @@ export class Ledger {
     let plan = [...this.#blocks];
     let total = this.total();
     const evicted: Eviction[] = [];
+    const remaining = [...order];
 
-    for (const candidate of order) {
-      const next = plan.filter((each) => each.id !== candidate.id);
-      const after = this.#count(this.#render(next));
-      // A removal that frees nothing is still taken. With a non-additive
-      // counter two blocks can cost ten together and ten apart, so each
-      // one alone frees nothing and BOTH have to go — a rule demanding
-      // per-step savings gives up while a fit is still available.
-      evicted.push({ id: candidate.id, freed: total - after });
-      plan = next;
-      total = after;
-      if (total <= this.budget) break;
+    while (total > this.budget && remaining.length > 0) {
+      const measured = remaining.map((candidate) => ({
+        candidate,
+        after: this.#count(this.#renderSafely(plan.filter((each) => each.id !== candidate.id))),
+      }));
+
+      // A candidate that actually helps, in priority order — and only if
+      // none does, the lowest-priority one anyway.
+      //
+      // Both halves matter. Taking a zero-saving removal while a helpful
+      // one is available throws away context for nothing: with the right
+      // seams, dropping `b` alone fits and dropping `a` first saves zero,
+      // so a strictly-in-order loop discards both. And refusing
+      // zero-saving removals altogether gives up when two blocks cost ten
+      // together and ten apart, where both have to go.
+      const chosen = measured.find((each) => each.after < total) ?? measured[0]!;
+      evicted.push({ id: chosen.candidate.id, freed: total - chosen.after });
+      plan = plan.filter((each) => each.id !== chosen.candidate.id);
+      total = chosen.after;
+      remaining.splice(
+        remaining.findIndex((each) => each.id === chosen.candidate.id),
+        1,
+      );
     }
 
     if (total > this.budget) {
