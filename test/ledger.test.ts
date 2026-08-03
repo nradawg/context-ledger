@@ -145,6 +145,52 @@ describe('marginal cost', () => {
     void l;
   });
 
+  it('refuses a renderer that calls fit()', () => {
+    // The nested fit evicts and caches a new total; the outer render then
+    // caches text from the original snapshot.
+    const reentrant: Ledger = new Ledger({
+      limit: 1000,
+      maxOutput: 10,
+      count: wordishCounter,
+      render: (blocks) => {
+        reentrant.fit();
+        return blocks.map((each) => each.text).join(' ');
+      },
+    });
+    reentrant.add(block('a', 'alpha'));
+    reentrant.add(block('b', 'beta'));
+    expect(() => reentrant.render()).toThrow(/while a renderer or counter is running/);
+    expect(reentrant.blocks).toHaveLength(2);
+  });
+
+  it('keeps the evictions and the result together when a counter throws late', () => {
+    // Committing and THEN counting leaves the blocks gone and the caller
+    // holding an exception instead of a result.
+    let calls = 0;
+    const flaky = (text: string): number => {
+      calls++;
+      if (calls > 6) throw new Error('tokenizer died');
+      return wordishCounter(text);
+    };
+    const l = new Ledger({
+      limit: 6,
+      maxOutput: 1,
+      count: flaky,
+      render: (blocks) => blocks.map((each) => each.text).join(' '),
+    });
+    l.add(block('a', 'alpha beta gamma'));
+    l.add(block('b', 'delta epsilon'));
+    let threw = false;
+    try {
+      l.fit();
+    } catch {
+      threw = true;
+    }
+    // Either it returned a result, or it threw and changed nothing.
+    if (threw) expect(l.blocks).toHaveLength(2);
+    else expect(l.total()).toBeLessThanOrEqual(l.budget);
+  });
+
   it('does not let a nested callback unlock the outer one', () => {
     // A renderer that calls a read nests a counter callback inside
     // itself; a wrapper that clears the flag hands the lock back.

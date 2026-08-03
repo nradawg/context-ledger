@@ -280,6 +280,11 @@ export class Ledger {
    * stops when the arithmetic says it fits rather than when it does.
    */
   fit(): FitResult {
+    // A renderer that calls `fit()` mid-render evicts a block and caches
+    // the new total, and then the outer render caches text from the
+    // original snapshot — leaving `render()`, `total()`, and `blocks`
+    // describing three different contexts.
+    this.#assertIdle('fit the context');
     if (this.fits()) {
       return { fits: true, evicted: [], total: this.total(), remaining: this.remaining };
     }
@@ -295,16 +300,16 @@ export class Ledger {
 
     let plan = [...this.#blocks];
     let total = this.total();
+    let finalText = this.render();
     const evicted: Eviction[] = [];
     const remaining = [...order];
 
     while (total > this.budget && remaining.length > 0) {
-      const measured = remaining.map((candidate) => ({
-        candidate,
-        after: this.#countSafely(
-          this.#renderSafely(plan.filter((each) => each.id !== candidate.id)),
-        ),
-      }));
+      const measured = remaining.map((candidate) => {
+        const next = plan.filter((each) => each.id !== candidate.id);
+        const text = this.#renderSafely(next);
+        return { candidate, text, after: this.#countSafely(text) };
+      });
 
       // A candidate that actually helps, in priority order — and only if
       // none does, the lowest-priority one anyway.
@@ -328,6 +333,7 @@ export class Ledger {
       evicted.push({ id: chosen.candidate.id, freed: total - chosen.after });
       plan = plan.filter((each) => each.id !== chosen.candidate.id);
       total = chosen.after;
+      finalText = chosen.text;
       remaining.splice(
         remaining.findIndex((each) => each.id === chosen.candidate.id),
         1,
@@ -347,10 +353,15 @@ export class Ledger {
       );
     }
 
+    // Every fallible call is already done. Committing and THEN counting
+    // means a counter that throws on the final measurement leaves the
+    // evictions applied and the caller holding an exception instead of a
+    // result — the blocks are gone and nothing says which.
     this.#blocks.length = 0;
     this.#blocks.push(...plan);
-    this.#invalidate();
-    return { fits: true, evicted, total: this.total(), remaining: this.remaining };
+    this.#cachedText = finalText;
+    this.#cachedTotal = total;
+    return { fits: true, evicted, total, remaining: this.budget - total };
   }
 
   /**
