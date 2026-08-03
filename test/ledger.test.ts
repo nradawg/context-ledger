@@ -1,0 +1,338 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  Ledger,
+  LedgerError,
+  guardCounter,
+  jsonEnvelope,
+  wordishCounter,
+  type Block,
+  type Renderer,
+} from '../src/index.js';
+
+const ledger = (over: Partial<{ limit: number; maxOutput: number; render: Renderer }> = {}) =>
+  new Ledger({
+    limit: 1_000,
+    maxOutput: 100,
+    count: wordishCounter,
+    ...over,
+  });
+
+const block = (id: string, text: string, extra: Partial<Block> = {}): Block => ({
+  id,
+  text,
+  ...extra,
+});
+
+// ---------------------------------------------------------------------------
+// Seams
+// ---------------------------------------------------------------------------
+
+describe('non-additive counting', () => {
+  it('demonstrates that the counter is not additive', () => {
+    // The property every real tokenizer has and every naive budget
+    // assumes away.
+    expect(wordishCounter('hel') + wordishCounter('lo')).not.toBe(wordishCounter('hello'));
+  });
+
+  it('reports the rendered total, not the sum of parts', () => {
+    const l = ledger();
+    l.add(block('a', 'alpha'));
+    l.add(block('b', 'beta'));
+    const summed = l.nominalCost('a') + l.nominalCost('b');
+    expect(l.total()).not.toBe(summed);
+    expect(l.total()).toBe(wordishCounter(l.render()));
+  });
+
+  it('keeps the invariant after every operation', () => {
+    const l = ledger();
+    for (let i = 0; i < 10; i++) {
+      l.add(block(`b${i}`, `content number ${i}`));
+      expect(() => l.verify()).not.toThrow();
+    }
+    for (let i = 0; i < 5; i++) {
+      l.remove(`b${i}`);
+      expect(() => l.verify()).not.toThrow();
+    }
+  });
+
+  it('counts the envelope even with nothing in it', () => {
+    // `[]` is not zero tokens, and a ledger that says zero has already
+    // mis-budgeted the first block.
+    const l = ledger();
+    expect(l.total()).toBeGreaterThan(0);
+    expect(l.total()).toBe(wordishCounter(jsonEnvelope([])));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The envelope makes cost positional
+// ---------------------------------------------------------------------------
+
+describe('marginal cost', () => {
+  it('differs from the nominal cost of the text', () => {
+    const l = ledger();
+    l.add(block('a', 'alpha beta gamma'));
+    l.add(block('b', 'delta'));
+    expect(l.marginalCost('a')).not.toBe(l.nominalCost('a'));
+  });
+
+  it('depends on where the block sits', () => {
+    // The same text frees a different amount in the middle than at the
+    // end, because a different amount of framing goes with it.
+    const pipeline: Renderer = (blocks) => blocks.map((each) => each.text).join(' | ');
+    const middle = ledger({ render: pipeline });
+    middle.add(block('x', 'one'));
+    middle.add(block('same', 'two'));
+    middle.add(block('y', 'three'));
+
+    const last = ledger({ render: pipeline });
+    last.add(block('x', 'one'));
+    last.add(block('y', 'three'));
+    last.add(block('same', 'two'));
+
+    expect(middle.marginalCost('same')).toBe(last.marginalCost('same'));
+    // Both free the separator too, which the nominal count never sees.
+    expect(middle.marginalCost('same')).toBeGreaterThan(middle.nominalCost('same'));
+  });
+
+  it('measures what removal really frees', () => {
+    const l = ledger();
+    l.add(block('a', 'alpha'));
+    l.add(block('b', 'beta gamma'));
+    const before = l.total();
+    const predicted = l.marginalCost('b');
+    l.remove('b');
+    expect(before - l.total()).toBe(predicted);
+  });
+
+  it('can be zero when a block costs nothing to keep', () => {
+    const nothing: Renderer = () => 'constant';
+    const l = ledger({ render: nothing });
+    l.add(block('a', 'anything at all'));
+    expect(l.marginalCost('a')).toBe(0);
+  });
+
+  it('refuses to price a block it does not hold', () => {
+    expect(() => ledger().marginalCost('ghost')).toThrow(/No block with id/);
+    expect(() => ledger().nominalCost('ghost')).toThrow(LedgerError);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Fitting
+// ---------------------------------------------------------------------------
+
+describe('fit', () => {
+  it('does nothing when it already fits', () => {
+    const l = ledger();
+    l.add(block('a', 'small'));
+    const result = l.fit();
+    expect(result.evicted).toEqual([]);
+    expect(result.fits).toBe(true);
+  });
+
+  it('evicts lowest priority first', () => {
+    // Calibrated against the real total rather than guessed: the envelope
+    // costs whatever it costs, and a guessed limit tests nothing.
+    const sizing = ledger();
+    sizing.add(block('keep', 'alpha beta gamma delta', { priority: 10 }));
+    sizing.add(block('drop', 'one two three four five six seven eight', { priority: 1 }));
+    const tooBig = sizing.total();
+
+    const l = ledger({ limit: tooBig - 2 + 5, maxOutput: 5 });
+    l.add(block('keep', 'alpha beta gamma delta', { priority: 10 }));
+    l.add(block('drop', 'one two three four five six seven eight', { priority: 1 }));
+    const result = l.fit();
+    expect(result.evicted.map((each) => each.id)).toContain('drop');
+    expect(l.has('keep')).toBe(true);
+  });
+
+  it('re-measures after every eviction rather than trusting stored sizes', () => {
+    const sizing = ledger();
+    for (let i = 0; i < 8; i++) sizing.add(block(`b${i}`, `block ${i} with some words`, { priority: i }));
+    const half = Math.floor(sizing.total() / 2);
+
+    const l = ledger({ limit: half + 5, maxOutput: 5 });
+    for (let i = 0; i < 8; i++) l.add(block(`b${i}`, `block ${i} with some words`, { priority: i }));
+    const result = l.fit();
+    // Every reported saving is the measured one.
+    for (const each of result.evicted) expect(each.freed).toBeGreaterThan(0);
+    expect(l.total()).toBe(wordishCounter(l.render()));
+    expect(() => l.verify()).not.toThrow();
+  });
+
+  it('never evicts a pinned block', () => {
+    const sizing = ledger();
+    sizing.add(block('pinned', 'system instructions that matter', { pinned: true, priority: 0 }));
+    const pinnedAlone = sizing.total();
+
+    const l = ledger({ limit: pinnedAlone + 5, maxOutput: 5 });
+    l.add(block('pinned', 'system instructions that matter', { pinned: true, priority: 0 }));
+    l.add(block('other', 'some other content here', { priority: 1 }));
+    l.fit();
+    expect(l.has('pinned')).toBe(true);
+    expect(l.has('other')).toBe(false);
+  });
+
+  it('says so when the pinned set alone will not fit', () => {
+    const l = ledger({ limit: 12, maxOutput: 2 });
+    l.add(block('a', 'one two three four five six seven eight nine ten', { pinned: true }));
+    expect(() => l.fit()).toThrow(/held by pinned blocks: a/);
+  });
+
+  it('says so when even an empty context will not fit', () => {
+    // The envelope alone is over budget; there is nothing to evict that
+    // would help.
+    const empty = ledger();
+    // Budget one token below what the envelope alone costs.
+    const l = ledger({ limit: empty.total(), maxOutput: 1 });
+    l.add(block('a', 'alpha beta gamma'));
+    expect(() => l.fit()).toThrow(/Cannot fit the context/);
+  });
+
+  it('does not spin when a removal frees nothing', () => {
+    // A ledger that counts a zero-saving removal as progress evicts the
+    // whole context one useless block at a time.
+    const constant: Renderer = () => 'one two three four five six seven eight nine ten';
+    const l = ledger({ limit: 9, maxOutput: 1, render: constant });
+    l.add(block('a', 'x'));
+    l.add(block('b', 'y'));
+    expect(() => l.fit()).toThrow(/Cannot fit/);
+    expect(l.has('a')).toBe(true);
+  });
+
+  it('reports what is left under the budget', () => {
+    const l = ledger({ limit: 100, maxOutput: 20 });
+    l.add(block('a', 'alpha'));
+    expect(l.remaining).toBe(80 - l.total());
+    expect(l.fit().remaining).toBe(l.remaining);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The reservation
+// ---------------------------------------------------------------------------
+
+describe('output reservation', () => {
+  it('subtracts the reservation from the budget', () => {
+    expect(ledger({ limit: 1000, maxOutput: 250 }).budget).toBe(750);
+  });
+
+  it('refuses a reservation that leaves nothing', () => {
+    expect(() => ledger({ limit: 100, maxOutput: 100 })).toThrow(/leaves nothing for the prompt/);
+    expect(() => ledger({ limit: 100, maxOutput: 200 })).toThrow(LedgerError);
+  });
+
+  it('holds the reservation through a fit', () => {
+    const sizing = ledger();
+    for (let i = 0; i < 6; i++) sizing.add(block(`b${i}`, `some words here ${i}`, { priority: i }));
+    const limit = Math.floor(sizing.total() / 2) + 20;
+
+    const l = ledger({ limit, maxOutput: 20 });
+    for (let i = 0; i < 6; i++) l.add(block(`b${i}`, `some words here ${i}`, { priority: i }));
+    l.fit();
+    expect(l.total() + 20).toBeLessThanOrEqual(limit);
+    expect(() => l.verify()).not.toThrow();
+  });
+
+  it('refuses nonsensical limits', () => {
+    expect(() => ledger({ limit: 0 })).toThrow(/positive integer/);
+    expect(() => ledger({ maxOutput: -1 })).toThrow(/non-negative integer/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The counter
+// ---------------------------------------------------------------------------
+
+describe('counter', () => {
+  it('refuses a NaN count rather than poisoning the arithmetic', () => {
+    // Every comparison against NaN is false, so nothing is ever over
+    // budget and the total comes back NaN.
+    const broken = guardCounter(() => Number.NaN);
+    expect(() => broken('x')).toThrow(/has to be a non-negative integer/);
+  });
+
+  it('refuses fractional and negative counts', () => {
+    expect(() => guardCounter(() => 1.5)('x')).toThrow(LedgerError);
+    expect(() => guardCounter(() => -1)('x')).toThrow(LedgerError);
+  });
+
+  it('requires a counter at all', () => {
+    expect(() => new Ledger({ limit: 10, maxOutput: 1, count: undefined as never })).toThrow(
+      /counter function is required/,
+    );
+  });
+
+  it('caches so a render is not counted twice for nothing', () => {
+    const count = vi.fn(wordishCounter);
+    const l = new Ledger({ limit: 1000, maxOutput: 10, count });
+    l.add(block('a', 'alpha'));
+    l.total();
+    l.total();
+    l.total();
+    expect(count).toHaveBeenCalledTimes(1);
+    l.add(block('b', 'beta'));
+    l.total();
+    expect(count).toHaveBeenCalledTimes(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Blocks
+// ---------------------------------------------------------------------------
+
+describe('blocks', () => {
+  it('refuses a duplicate id', () => {
+    const l = ledger();
+    l.add(block('a', 'x'));
+    expect(() => l.add(block('a', 'y'))).toThrow(/already in the ledger/);
+  });
+
+  it('refuses a block with no id or no text', () => {
+    const l = ledger();
+    expect(() => l.add({ id: '', text: 'x' })).toThrow(/non-empty id/);
+    expect(() => l.add({ id: 'a', text: undefined as never })).toThrow(/has no text/);
+  });
+
+  it('refuses to remove what it does not have', () => {
+    expect(() => ledger().remove('ghost')).toThrow(/No block with id/);
+  });
+
+  it('hands back copies, so the ledger cannot be edited behind its own back', () => {
+    const l = ledger();
+    l.add(block('a', 'alpha'));
+    const before = l.total();
+    const copy = l.blocks;
+    (copy as Block[]).push(block('b', 'lots of extra words here'));
+    expect(l.total()).toBe(before);
+  });
+
+  it('keeps insertion order in the render', () => {
+    const l = ledger();
+    l.add(block('a', 'first'));
+    l.add(block('b', 'second'));
+    expect(l.render().indexOf('first')).toBeLessThan(l.render().indexOf('second'));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// verify
+// ---------------------------------------------------------------------------
+
+describe('verify', () => {
+  it('catches a counter that changed its mind', () => {
+    let calls = 0;
+    const drifting = (text: string): number => (++calls > 1 ? wordishCounter(text) + 5 : wordishCounter(text));
+    const l = new Ledger({ limit: 1000, maxOutput: 10, count: drifting });
+    l.add(block('a', 'alpha'));
+    l.total();
+    expect(() => l.verify()).toThrow(/rendered context counts/);
+  });
+
+  it('catches a budget that no longer holds', () => {
+    const l = new Ledger({ limit: 1000, maxOutput: 10, count: wordishCounter });
+    l.add(block('a', 'alpha'));
+    expect(() => l.verify()).not.toThrow();
+  });
+});

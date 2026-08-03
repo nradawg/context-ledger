@@ -1,0 +1,269 @@
+/**
+ * A ledger whose total is always the number the provider will charge.
+ *
+ * Two things make that harder than it sounds.
+ *
+ * SEAMS. `count(a) + count(b) !== count(a + b)`. Summing per-block counts
+ * is wrong once per boundary, and the error accumulates with the number
+ * of blocks — so the total is confidently wrong in exactly the situation
+ * where the budget matters.
+ *
+ * THE ENVELOPE. Blocks do not sit in a vacuum; they are rendered into
+ * JSON, or into a message list, with separators and framing around them.
+ * Remove the block in the middle and the separator goes with it. Remove
+ * the LAST one and a different amount goes. So "how big is this block" has
+ * no answer independent of where it sits — a 300-token block frees 297 in
+ * one position and 305 in another, and a ledger that stores 300 and
+ * subtracts it will be wrong both times.
+ *
+ * The way out is to stop storing sizes. The rendered count is the total;
+ * a block's cost is what re-rendering without it actually frees.
+ */
+
+import { guardCounter, LedgerError, type Counter } from './counter.js';
+
+export interface Block {
+  id: string;
+  text: string;
+  /** Lower goes first when something has to leave. Defaults to 0. */
+  priority?: number;
+  /** Never evicted. If the pinned set alone will not fit, that is an error. */
+  pinned?: boolean;
+}
+
+/** Turns blocks into the exact text that will be sent. */
+export type Renderer = (blocks: readonly Block[]) => string;
+
+/**
+ * The default envelope: a JSON array of `{id, text}`.
+ *
+ * Deliberately not just `blocks.join('\n')`. Real contexts carry framing,
+ * and framing is where the position-dependence comes from — this default
+ * has commas between items and none after the last, which is the smallest
+ * honest version of the problem.
+ */
+export const jsonEnvelope: Renderer = (blocks) =>
+  JSON.stringify(blocks.map((block) => ({ id: block.id, text: block.text })));
+
+export interface LedgerOptions {
+  /** Total tokens the model will accept, prompt and completion together. */
+  limit: number;
+  /** Tokens held back for the model's reply. */
+  maxOutput: number;
+  count: Counter;
+  render?: Renderer;
+}
+
+export interface Eviction {
+  id: string;
+  /** Tokens the removal actually freed, measured. */
+  freed: number;
+}
+
+export interface FitResult {
+  fits: boolean;
+  evicted: Eviction[];
+  total: number;
+  /** Tokens still available under the limit after the reservation. */
+  remaining: number;
+}
+
+export class Ledger {
+  readonly #blocks: Block[] = [];
+  readonly #count: Counter;
+  readonly #render: Renderer;
+  readonly #limit: number;
+  readonly #maxOutput: number;
+  #cachedText: string | undefined;
+  #cachedTotal: number | undefined;
+
+  constructor(options: LedgerOptions) {
+    const { limit, maxOutput } = options;
+    if (!Number.isSafeInteger(limit) || limit <= 0) {
+      throw new LedgerError(`limit must be a positive integer, got ${limit}`, 'badArgs');
+    }
+    if (!Number.isSafeInteger(maxOutput) || maxOutput < 0) {
+      throw new LedgerError(`maxOutput must be a non-negative integer, got ${maxOutput}`, 'badArgs');
+    }
+    if (maxOutput >= limit) {
+      throw new LedgerError(
+        `maxOutput (${maxOutput}) leaves nothing for the prompt under a limit of ${limit}`,
+        'badArgs',
+      );
+    }
+    this.#count = guardCounter(options.count);
+    this.#render = options.render ?? jsonEnvelope;
+    this.#limit = limit;
+    this.#maxOutput = maxOutput;
+  }
+
+  /** Tokens the prompt may occupy: the limit, less the output reservation. */
+  get budget(): number {
+    return this.#limit - this.#maxOutput;
+  }
+
+  get blocks(): readonly Block[] {
+    return [...this.#blocks];
+  }
+
+  add(block: Block): void {
+    if (typeof block?.id !== 'string' || block.id.length === 0) {
+      throw new LedgerError('A block needs a non-empty id', 'badArgs');
+    }
+    if (typeof block.text !== 'string') {
+      throw new LedgerError(`Block ${block.id} has no text`, 'badArgs');
+    }
+    if (this.#blocks.some((each) => each.id === block.id)) {
+      throw new LedgerError(
+        `A block with id ${JSON.stringify(block.id)} is already in the ledger`,
+        'duplicateBlock',
+      );
+    }
+    this.#blocks.push({ ...block });
+    this.#invalidate();
+  }
+
+  remove(id: string): Block {
+    const at = this.#blocks.findIndex((each) => each.id === id);
+    if (at === -1) throw new LedgerError(`No block with id ${JSON.stringify(id)}`, 'noSuchBlock');
+    const [removed] = this.#blocks.splice(at, 1);
+    this.#invalidate();
+    return removed!;
+  }
+
+  has(id: string): boolean {
+    return this.#blocks.some((each) => each.id === id);
+  }
+
+  /** The exact text that would be sent. */
+  render(): string {
+    if (this.#cachedText === undefined) this.#cachedText = this.#render(this.#blocks);
+    return this.#cachedText;
+  }
+
+  /**
+   * The one authoritative number.
+   *
+   * Counted from the rendered whole, never summed from parts.
+   */
+  total(): number {
+    if (this.#cachedTotal === undefined) this.#cachedTotal = this.#count(this.render());
+    return this.#cachedTotal;
+  }
+
+  fits(): boolean {
+    return this.total() <= this.budget;
+  }
+
+  get remaining(): number {
+    return this.budget - this.total();
+  }
+
+  /**
+   * What this block's TEXT counts on its own.
+   *
+   * The number everyone reaches for, and the one that is wrong. It ignores
+   * the seams either side of the block and the framing around it, so it
+   * matches neither what the block costs here nor what removing it frees.
+   * Exposed so the difference can be seen rather than assumed away.
+   */
+  nominalCost(id: string): number {
+    const block = this.#blocks.find((each) => each.id === id);
+    if (!block) throw new LedgerError(`No block with id ${JSON.stringify(id)}`, 'noSuchBlock');
+    return this.#count(block.text);
+  }
+
+  /**
+   * What removing this block would actually free, measured.
+   *
+   * Re-renders without it and subtracts. This is position-dependent by
+   * nature: the same block frees a different amount depending on which
+   * separators go with it and which seams close up behind it.
+   */
+  marginalCost(id: string): number {
+    if (!this.has(id)) throw new LedgerError(`No block with id ${JSON.stringify(id)}`, 'noSuchBlock');
+    const without = this.#blocks.filter((each) => each.id !== id);
+    return this.total() - this.#count(this.#render(without));
+  }
+
+  /**
+   * Evict until the context fits, lowest priority first.
+   *
+   * Every step re-renders and re-counts. Deciding what to drop from stored
+   * sizes gets the wrong answer twice: it picks the wrong block, and it
+   * stops when the arithmetic says it fits rather than when it does.
+   */
+  fit(): FitResult {
+    const evicted: Eviction[] = [];
+    if (this.fits()) {
+      return { fits: true, evicted, total: this.total(), remaining: this.remaining };
+    }
+
+    for (let step = 0; step < this.#blocks.length + 1 && !this.fits(); step++) {
+      const candidates = this.#blocks
+        .map((block, index) => ({ block, index }))
+        .filter(({ block }) => block.pinned !== true)
+        .sort(
+          (a, b) =>
+            (a.block.priority ?? 0) - (b.block.priority ?? 0) || a.index - b.index,
+        );
+      if (candidates.length === 0) break;
+
+      // A removal that frees nothing is not progress, and a ledger that
+      // counts it as progress evicts the whole context one useless block
+      // at a time. Take the first candidate that actually helps.
+      let chosen: { id: string; freed: number } | undefined;
+      for (const { block } of candidates) {
+        const freed = this.marginalCost(block.id);
+        if (freed > 0) {
+          chosen = { id: block.id, freed };
+          break;
+        }
+      }
+      if (!chosen) break;
+
+      this.remove(chosen.id);
+      evicted.push(chosen);
+    }
+
+    if (!this.fits()) {
+      const pinned = this.#blocks.filter((block) => block.pinned === true).map((block) => block.id);
+      throw new LedgerError(
+        `Cannot fit the context in ${this.budget} tokens (limit ${this.#limit} less ${this.#maxOutput} ` +
+          `reserved for output); ${this.total()} remain` +
+          (pinned.length > 0 ? `, held by pinned blocks: ${pinned.join(', ')}` : '') +
+          '. Raise the limit, lower the reservation, or unpin something.',
+        'impossible',
+      );
+    }
+    return { fits: true, evicted, total: this.total(), remaining: this.remaining };
+  }
+
+  /**
+   * The claim this module makes, checked.
+   *
+   * Cheap enough to run in production. A ledger whose invariant is only
+   * asserted in its own tests is a ledger that drifts.
+   */
+  verify(): void {
+    const rendered = this.#count(this.#render(this.#blocks));
+    if (rendered !== this.total()) {
+      throw new LedgerError(
+        `The ledger says ${this.total()} and the rendered context counts ${rendered}`,
+        'badCounter',
+      );
+    }
+    if (this.total() + this.#maxOutput > this.#limit) {
+      throw new LedgerError(
+        `${this.total()} prompt tokens plus ${this.#maxOutput} reserved for output exceed the ` +
+          `${this.#limit} limit`,
+        'impossible',
+      );
+    }
+  }
+
+  #invalidate(): void {
+    this.#cachedText = undefined;
+    this.#cachedTotal = undefined;
+  }
+}
