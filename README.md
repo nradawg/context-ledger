@@ -15,6 +15,32 @@ ledger.verify();          // renderedTokenCount === total() && total + maxOutput
 send(ledger.render());
 ```
 
+## Feeding it a real transcript
+
+`blocksFromMessages` takes the message list an agent loop already has and returns blocks the ledger can evict safely. It recognises Anthropic Messages (`tool_use` / `tool_result`), OpenAI Chat (`tool_calls` / role `tool`), OpenAI Responses items (`function_call` / `function_call_output`, with a `reasoning` item kept with the item after it) and Vercel AI SDK messages (`tool-call` / `tool-result`).
+
+```ts
+import { Ledger, blocksFromMessages, messagesFromBlocks, parseJsonl } from 'context-ledger';
+
+const messages = parseJsonl(fs.readFileSync('run.jsonl', 'utf8'));   // or the array you already have
+const { blocks, render, unmatched } = blocksFromMessages(messages);
+
+const ledger = new Ledger({ limit: 200_000, maxOutput: 8_000, count: tokenizer, render });
+for (const block of blocks) ledger.add(block);
+ledger.fit();
+const toSend = messagesFromBlocks(ledger.blocks);
+```
+
+A tool call and its result are only valid together, so they become **one block**: everything from the call through the last result that answers it. Evicting one message at a time leaves half an exchange behind and the provider rejects the request.
+
+- `system` and `developer` messages are pinned (`pinSystem: false` turns that off).
+- The last group is pinned (`keepLast`, default 1).
+- Everything else has priority 0, so the default policy drops the oldest group first.
+- `unmatched` lists call ids with no result and result ids with no call in the input. They are reported, not repaired.
+- `render` produces the surviving messages as one JSON array, and that string is what your counter is handed.
+
+Not handled: the adapter does not check role alternation, so after eviction the first kept message may be an assistant turn. It also does not count tool definitions or the system prompt when those travel outside the message list; add them as pinned blocks with a renderer of your own.
+
 ## `count(a) + count(b) !== count(a + b)`
 
 BPE merges across whatever boundary you hand it. Summing per-block counts is wrong once per seam, and the error accumulates with the number of blocks — so a total built by addition is confidently wrong in exactly the situation where the budget matters.
@@ -99,7 +125,7 @@ Five rounds, and every finding was a way for the three views — `blocks`, `rend
 
 ```bash
 npm install
-npm test   # 46 tests: seams, positional cost, eviction policy, reentrancy, transactions
+npm test   # 62 tests: seams, positional cost, eviction policy, reentrancy, transactions, message adapters
 ```
 
 ## License
